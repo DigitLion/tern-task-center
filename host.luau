@@ -215,14 +215,35 @@ local function mutate(board, q, origin, tasks, waiting, pending)
 		end
 	else
 		check(t, "找不到任务。")
-		if op == "claim" then
+		if op == "claim" or op == "attach" then
 			check(t.status == "ready" and not t.dir, "任务尚未就绪，或已派工。")
 			check(absolute(q.dir) and commit(q.base), "工作树路径或基准提交无效。")
 			for _, other in ipairs(board.tasks) do
 				check(other.dir ~= q.dir, "该目录已由其他任务使用。")
+				check(not q.external or other.external ~= q.external, "该分支已接入其他任务。")
 			end
 			freeTarget(board, t.id)
-			t.phase, t.dir, t.base, t.claim, t.owner = "starting", q.dir, q.base, board.rev + 1, origin
+			if op == "attach" then
+				-- Existing checkouts belong to the user or another plugin. This
+				-- operation never launches a process or creates a managed tree.
+				local branch = clean(q.external, 1024, "工作树分支名无效。")
+				check(branch == q.external and not branch:find("%s"), "工作树分支名无效。")
+				local binding = if q.target then targetOf(q.target, origin) else t.target
+				check(not binding or binding.cwd == q.dir, "已绑定其他目录，请先解除会话绑定。")
+				t.phase, t.dir, t.base, t.external, t.target = "working", q.dir, q.base, branch, binding
+			else
+				check(not t.target, "已绑定会话，请先解除绑定或接入现有工作树。")
+				t.phase, t.dir, t.base, t.claim, t.owner = "starting", q.dir, q.base, board.rev + 1, origin
+			end
+		elseif op == "detach" then
+			check(t.external and t.dir, "只可解除外部工作树的关联。")
+			freeTarget(board, t.id)
+			invalidate(board, t.id)
+			t.phase, t.dir, t.base, t.external, t.target = "ready", nil, nil, nil, nil
+		elseif op == "unbind" then
+			check(t.target and t.phase ~= "starting", "未绑定会话或正在派工。")
+			freeTarget(board, t.id)
+			t.target = nil
 		elseif op == "started" then
 			check(t.phase == "starting" and t.claim == q.claim and t.owner == origin
 				and q.dir == t.dir and q.base == t.base, "派工记录已变化，请核对工作树和会话。")

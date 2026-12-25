@@ -7,6 +7,11 @@ local tone = {ready="ok", verified="wait", waiting="wait", failed="error", accep
 local receipts = {sending="投递待核对", uncertain="结果未知", queued="已排队", accepted="已提交"}
 local mounted = false
 
+local function phaseLabel(t)
+    if t.status=="ready" and t.bound then return "已绑定" end
+    return status[t.status]
+end
+
 local function draw(ui, m)
     if mounted then ui.remove("center") end
     mounted = true
@@ -33,7 +38,7 @@ local function draw(ui, m)
     local ready, done, attention = 0, 0, 0
     for _, t in ipairs(tasks) do
         if t.id == m.selected then current = t end
-        if t.status == "ready" then ready += 1 end
+        if t.status == "ready" and not t.bound and not t.dir then ready += 1 end
         if t.status == "accepted" then done += 1 end
         local level = 1
         for _, dep in ipairs(t.after) do level = math.max(level,(levels[dep] or 0)+1) end
@@ -85,7 +90,7 @@ local function draw(ui, m)
         node(line, "small cut", t.id)
         gap(line)
         if incoming[t.id]>0 then node(line, "counter", "待办 "..incoming[t.id]) end
-        node(line, if t.input then "wait" else tone[t.status] or "small", if t.input then "需要输入" else status[t.status])
+        node(line, if t.input then "wait" else tone[t.status] or "small", if t.input then "需要输入" else phaseLabel(t))
         if m.filter=="deps" and #t.after>0 then node(row, "small cut", "依赖  "..table.concat(t.after, " + ")) end
     end
     if #sorted==0 then node(entries, "meta", if #tasks==0 then "暂无任务" else "没有待处理任务") end
@@ -100,12 +105,15 @@ local function draw(ui, m)
     else
         local t = current
         local line = node(right, "line")
-        node(line, tone[t.status] or "small", status[t.status])
+        node(line, tone[t.status] or "small", phaseLabel(t))
         node(line, "small", t.id)
         if t.head then node(line,"small",string.sub(t.head,1,8)) end
         gap(line)
         button(line,"find2","切换任务","plain")
         node(right,"heading",t.title)
+        if t.external then
+            node(right,"note","已接入工作树  ·  "..t.external.."\n请在 Overseer 或原工作树管理工具中维护目录和会话。")
+        end
         if #t.after>0 then
             local deps = node(right,"line")
             node(deps,"small","前置")
@@ -122,13 +130,21 @@ local function draw(ui, m)
             end
         end
         local actions = node(right, "buttons")
-        if t.status=="ready" then button(actions,"start","启动任务","primary") end
+        if t.status=="ready" then
+            if not t.bound then button(actions,"start","启动任务","primary") end
+            button(actions,"attach","接入当前工作树")
+        end
         if t.status=="starting" then button(actions,"recoverTask","核对派工结果") end
         if t.connected then button(actions,"jump","进入会话") end
-        if t.dir and not t.connected and t.status~="starting" and t.status~="blocked" then
+        if t.dir and not t.external and not t.connected and t.status~="starting" and t.status~="blocked" then
             button(actions,"launch","打开 OMP")
         end
         if t.status~="starting" then button(actions,"bind","绑定现有 OMP","plain") end
+        if t.bound and t.status~="starting" then button(actions,"unbind","解除会话绑定","plain") end
+        if t.status=="ready" then
+            node(right,"note",if t.bound then "已绑定会话，批量派工会跳过本任务。要验证已有分支，请在对应工作树中接入。"
+                else "已有 Overseer 分支？在对应终端或 OMP 中打开任务中心，选择「接入当前工作树」。")
+        end
         if t.agent then node(right,"note",t.agent) end
         if t.dir then
             local check = node(right,"buttons")
@@ -137,6 +153,7 @@ local function draw(ui, m)
             if t.status=="verified" then button(check,"accept","验收提交","primary") end
             if t.status=="verified" or t.status=="accepted" then button(check,"reopen","重新打开","plain") end
             button(check,"copydir","复制目录","plain")
+            if t.external then button(check,"detach","解除工作树关联","plain") end
             if m.stat then node(right,"stat",m.stat) end
         end
         local label = node(right,"line")

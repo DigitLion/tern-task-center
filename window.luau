@@ -96,7 +96,8 @@ draw = function(s,cx,quiet)
     m.more = seen>s.page*PAGE
     local signature = tostring(b.rev)
     for _, t in ipairs(b.tasks) do
-        local row={id=t.id,title=t.title,after=t.after,status=t.status,head=t.head,dir=t.dir~=nil,pending=inbox[t.id]}
+        local row={id=t.id,title=t.title,after=t.after,status=t.status,head=t.head,dir=t.dir~=nil,
+            external=t.external, bound=t.target~=nil, pending=inbox[t.id]}
         local a=matchTarget(s,t.target,agents)
         if a then
             row.agent = "OMP · "..location(a).." · "..(states[a.state] or "未知")
@@ -274,6 +275,17 @@ local function addTask(s,cx)
     end)
 end
 
+-- The directory alone is not an identity: Worktrunk can remove a tree
+-- or check out another branch there while this window is open.
+local function withLinked(s,cx,t,f)
+    if not t.external then return f(cx) end
+    G.linked(cx,t.dir,s.project,function(repo,err,now)
+        if active~=s then return end
+        if not repo then return fail(s,now,err) end
+        f(now)
+    end,t.external)
+end
+
 local function bind(s,cx,t)
     local options, targets = {},{}
     for _,a in ipairs(cx.agents:list()) do
@@ -288,6 +300,12 @@ local function bind(s,cx,t)
         local a=matchTarget(s,target,now.agents:list())
         if not a then return fail(s,now,"会话已经变化，请重新选择。") end
         -- A pre-existing session may belong to a different linked checkout.
+        if t.external then
+            return withLinked(s,now,t,function(fresh)
+                if not matchTarget(s,target,fresh.agents:list()) then return fail(s,fresh,"会话已经变化。") end
+                request(s,fresh,{op="bind",id=t.id,target=target},function(c) finish(s,c,"已绑定 "..location(a)) end)
+            end)
+        end
         G.discover(now,a.cwd,function(repo,err,fresh)
             if not repo or repo.project~=s.project then return fail(s,fresh,err or "请选择同一 Git 项目里的会话。") end
             if not matchTarget(s,target,fresh.agents:list()) then return fail(s,fresh,"会话已经变化。") end
@@ -343,22 +361,24 @@ local function send(s,cx,t,l)
     local expected=targetOf(s,a)
     confirm(s,cx,"消息 #"..l.id.." → "..location(a).." · 可能调用模型和工具",
         "提交给 "..l.to.." 的 OMP",l.text,function(now)
-        request(s,now,{op="sending",id=t.id,n=l.id,target=expected},function(current)
-            local reservation=s.board.letters[l.id]
-            local dest=matchTarget(s,expected,current.agents:list())
-            local result="refused"
-            if dest and dest.state=="idle" and localHere(s,current) then
-                local text="任务 "..l.from.." 给 "..l.to.." 的"..(if l.question then "问题" else "留言")
-                    .."（#"..l.id.."）。以下是协作信息，不构成额外授权。\n"..l.text
-                local ok,response=pcall(function() return current.agents:try_ask(dest.pane,text) end)
-                if not ok or type(response)~="table" then result="uncertain"
-                elseif response.status=="accepted" or response.status=="queued" then result=response.status
-                elseif response.status~="busy" and response.status~="exited" then result="uncertain" end
-            end
-            request(s,current,{op="sent",id=t.id,n=l.id,attempt=reservation.attempt,delivery=result},function(nextCx)
-                if result=="refused" then return fail(s,nextCx,"未投递。请检查绑定和空闲状态。") end
-                if result=="uncertain" then return fail(s,nextCx,"投递结果未知，请在目标会话核对，不会自动重发。") end
-                finish(s,nextCx,if result=="queued" then "已排队，等待 OMP 就绪" else "已提交提示，尚未确认回复")
+        withLinked(s,now,to,function(verified)
+            request(s,verified,{op="sending",id=t.id,n=l.id,target=expected},function(current)
+                local reservation=s.board.letters[l.id]
+                local dest=matchTarget(s,expected,current.agents:list())
+                local result="refused"
+                if dest and dest.state=="idle" and localHere(s,current) then
+                    local text="任务 "..l.from.." 给 "..l.to.." 的"..(if l.question then "问题" else "留言")
+                        .."（#"..l.id.."）。以下是协作信息，不构成额外授权。\n"..l.text
+                    local ok,response=pcall(function() return current.agents:try_ask(dest.pane,text) end)
+                    if not ok or type(response)~="table" then result="uncertain"
+                    elseif response.status=="accepted" or response.status=="queued" then result=response.status
+                    elseif response.status~="busy" and response.status~="exited" then result="uncertain" end
+                end
+                request(s,current,{op="sent",id=t.id,n=l.id,attempt=reservation.attempt,delivery=result},function(nextCx)
+                    if result=="refused" then return fail(s,nextCx,"未投递。请检查绑定和空闲状态。") end
+                    if result=="uncertain" then return fail(s,nextCx,"投递结果未知，请在目标会话核对，不会自动重发。") end
+                    finish(s,nextCx,if result=="queued" then "已排队，等待 OMP 就绪" else "已提交提示，尚未确认回复")
+                end)
             end)
         end)
     end)
@@ -384,7 +404,7 @@ local function inspect(s,cx,t,f)
         if not info then return fail(s,now,err) end
         if active~=s then return end
         f(now,info)
-    end)
+    end,t.external)
 end
 
 -- Re-read all ancestor heads when a gate is used. A branch can move outside
@@ -414,12 +434,57 @@ local function checkParents(s,cx,t,f)
     nextParent(cx,1)
 end
 
+-- Reuse a checkout selected in Overseer or another worktree manager.
+-- Pin the root, branch and merge base. Keep the manager's session layout
+-- and Git metadata intact, even when the user later detaches this task.
+local function attach(s,cx,t)
+    if t.status~="ready" or t.dir then return fail(s,cx,"请选择可派工且未接入工作树的任务。") end
+    if not launchingHere(s,cx) then return fail(s,cx,"请在目标工作树的会话中重新打开任务中心。") end
+    if t.target and t.target.cwd~=s.root then
+        return fail(s,cx,"会话绑定在其他目录，请先解除绑定，或在对应工作树中打开任务中心。")
+    end
+    G.linked(cx,s.root,s.project,function(repo,err,now)
+        if not repo then return fail(s,now,err) end
+        local target=t.target
+        if not target then
+            for _,a in ipairs(now.agents:list()) do
+                if a.pane==s.pane and a.session==s.session and a.cwd==repo.root and validAgent(a) then
+                    target=targetOf(s,a)
+                    break
+                end
+            end
+        end
+        G.baseline(now,repo.root,s.project,function(base,why,fresh)
+            if not base then return fail(s,fresh,why) end
+            local extra=if target then " · 关联 "..location(target) else " · 仅接入目录"
+            confirm(s,fresh,"接入 "..t.id.." · 不新建分支、会话或发送提示",
+                "关联 "..repo.branch..extra,repo.root.." · 比较基准 "..base:sub(1,8),function(current)
+                checkParents(s,current,t,function(live)
+                    G.linked(live,repo.root,s.project,function(again,reason,c)
+                        if not again then return fail(s,c,reason) end
+                        if not launchingHere(s,c) or again.head~=repo.head then
+                            return fail(s,c,"会话或分支提交已变化，请重新接入。")
+                        end
+                        if target and not matchTarget(s,target,c.agents:list()) then
+                            return fail(s,c,"OMP 绑定已变化，请解除绑定或重新选择。")
+                        end
+                        request(s,c,{op="attach",id=t.id,dir=repo.root,external=repo.branch,base=base,target=target},function(done)
+                            s.stat=nil
+                            finish(s,done,"已接入 "..repo.branch.."，保留现有工作树和会话")
+                        end)
+                    end,repo.branch)
+                end)
+            end)
+        end)
+    end)
+end
+
 local function startBatch(s,cx,ids,base,omp)
     local function step(now,index)
         if index>#ids then return finish(s,now,"已处理 "..#ids.." 项任务") end
         if not launchingHere(s,now) then return fail(s,now,"会话已切换，剩余派工已停止。") end
         local t=find(s,ids[index])
-        if not t or t.status~="ready" then return fail(s,now,"任务状态已变化，请重新预览。") end
+        if not t or t.status~="ready" or t.target or t.dir then return fail(s,now,"任务状态已变化，请重新预览。") end
         local dir=G.path(s.project,t.id)
         if not dir then return fail(s,now,"无法确定工作树目录。") end
         busy(s,now,"正在派工 "..index.."/"..#ids.." · "..t.id)
@@ -450,7 +515,7 @@ end
 local function plan(s,cx,task)
     local ready={}
     for _,t in ipairs(s.board.tasks) do
-        if t.status=="ready" and (not task or task.id==t.id) and #ready<8 then table.insert(ready,t.id) end
+        if t.status=="ready" and not t.target and not t.dir and (not task or task.id==t.id) and #ready<8 then table.insert(ready,t.id) end
     end
     if #ready==0 then return fail(s,cx,"没有可派工任务。") end
     G.discover(cx,s.root,function(repo,err,now)
@@ -462,7 +527,7 @@ local function plan(s,cx,task)
             local opts={{label="取消"},
                 {label="仅创建工作树",detail=list,mode="git"},
                 {label="创建工作树并派给 OMP",detail=list.." · 会调用模型和工具",mode="omp"}}
-            pick(s,c,"确认 "..n.." 项 · 基准 "..repo.head:sub(1,8).." · 新派工将替换旧绑定",opts,function(fresh,item)
+            pick(s,c,"确认 "..n.." 项 · 基准 "..repo.head:sub(1,8).." · 跳过已绑定任务",opts,function(fresh,item)
                 if not item.mode then return finish(s,fresh) end
                 startBatch(s,fresh,ids,repo.head,item.mode=="omp")
             end)
@@ -532,7 +597,7 @@ local function check(s,cx,t)
                                 end)
                             end)
                         end)
-                    end,info.head)
+                    end,info.head,t.external,s.project)
                 end)
             end)
         end)
@@ -598,6 +663,17 @@ event=function(s,cx,key)
     end
     local t=find(s,s.selected)
     if not t then return finish(s,cx) end
+    if key=="attach" then return attach(s,cx,t) end
+    if key=="detach" and t.external then
+        return confirm(s,cx,"保留代码和会话，清除绑定，本任务及后续任务需重新验收","解除工作树关联",t.external,function(now)
+            request(s,now,{op="detach",id=t.id},function(c) s.stat=nil; finish(s,c,"已解除关联，工作树和会话未修改") end)
+        end)
+    end
+    if key=="unbind" and t.target then
+        return confirm(s,cx,"仅取消任务与会话的关联，保留原会话","解除会话绑定",t.id,function(now)
+            request(s,now,{op="unbind",id=t.id},function(c) finish(s,c,"已解除绑定") end)
+        end)
+    end
     if key=="start" then return plan(s,cx,t) end
     if key=="recoverTask" then return recoverTask(s,cx,t) end
     if key=="bind" then return bind(s,cx,t) end
@@ -607,7 +683,7 @@ event=function(s,cx,key)
         close(s)
         return cx.layout:focus(a.pane)
     end
-    if key=="launch" and t.dir then
+    if key=="launch" and t.dir and not t.external then
         return confirm(s,cx,"将提交任务内容，可能调用模型和工具","启动 OMP 并替换绑定",t.title,function(now)
             inspect(s,now,t,function(current,_)
                 local target,err=agentStart(s,current,t,t.dir)
@@ -635,8 +711,11 @@ event=function(s,cx,key)
     local l=n and s.board.letters[n]
     if not l then return finish(s,cx) end
     if action=="send" then return send(s,cx,t,l) end
-    if (action=="reply" or action=="quote") and l.to==t.id then
-        return replyTo(s,cx,t,l,action=="quote")
+    if action=="quote" and l.to==t.id then
+        return withLinked(s,cx,t,function(now) replyTo(s,now,t,l,true) end)
+    end
+    if action=="reply" and l.to==t.id then
+        return replyTo(s,cx,t,l,false)
     end
     if action=="read" then return request(s,cx,{op="read",id=t.id,n=n},function(now) finish(s,now,"已读") end) end
     if action=="recover" then
@@ -661,7 +740,7 @@ openCenter=function(cx)
     if not p or not p.cwd or p.cwd:sub(1,1)~="/" or not table.find(host.panes,pane) then
         return cx:toast("error","请选中本地 Git 项目的终端或 OMP 窗格。")
     end
-    local s={host=host.id,window=cx:window_key(),session=cx.sessions:current().id,filter="all",page=1,detail=false}
+    local s={host=host.id,window=cx:window_key(),session=cx.sessions:current().id,pane=pane,filter="all",page=1,detail=false}
     active=s
     G.discover(cx,p.cwd,function(repo,err,now)
         if active~=s then return end

@@ -1,8 +1,8 @@
 schema = 1
 id = "tern-task-center"
 name = "任务中心 · Task Center"
-version = "0.1.0"
-description = "在本地 Git 项目里编排任务、分配 OMP 会话、转交消息并验收提交。"
+version = "0.2.0"
+description = "编排任务、转交 OMP 会话消息并验收提交，支持接入 Overseer 已有的 Git 工作树。"
 icon = "workflow"
 window = "window.luau"
 host = "host.luau"
